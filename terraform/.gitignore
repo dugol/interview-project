@@ -1,0 +1,18 @@
+# Local Terraform working dir, plugin cache, plans
+.terraform/
+*.tfplan
+
+# State files (never commit; lives in S3 backend)
+*.tfstate
+*.tfstate.*
+
+# Crash logs
+crash.log
+crash.*.log
+
+# tfvars may contain secrets — ignore all except the committed example
+*.tfvars
+!terraform.tfvars.example
+
+# NOTE: .terraform.lock.hcl is intentionally NOT ignored — it is committed
+# so provider versions are pinned and reproducible across machines/CI.

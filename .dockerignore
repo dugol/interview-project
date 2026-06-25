@@ -1,0 +1,26 @@
+# VCS
+.git
+.gitignore
+
+# Secrets — NEVER bake into the image; prod injects via env (Secrets Manager).
+.env
+.env.example
+
+# Python caches / artifacts
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Docs
+*.md
+
+# CI / infra (built and applied outside the image)
+.github/
+terraform/
+
+# Docker build inputs themselves
+docker-compose.yml
+Dockerfile

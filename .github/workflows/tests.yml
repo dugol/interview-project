@@ -1,0 +1,25 @@
+name: tests
+
+# Reusable workflow: runs the test suite with the same container parity
+# used locally (`docker compose run --rm web pytest`). It exposes no triggers
+# of its own and is consumed by other workflows via `uses:`.
+on:
+  workflow_call:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # The web service reads its config from .env (env_file in compose).
+      - name: Create .env from template
+        run: cp .env.example .env
+
+      # docker compose v2 ships preinstalled on ubuntu-latest.
+      - name: Build dev image
+        run: docker compose build web
+
+      - name: Run test suite
+        run: docker compose run --rm web pytest

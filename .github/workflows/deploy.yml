@@ -1,0 +1,150 @@
+name: deploy
+
+# Continuous deployment: only on pushes to main.
+# Requires a real AWS account plus the secrets/vars documented in
+# .github/DEPLOY.md. Without them this workflow cannot run (expected for
+# this deliverable); ci.yml is the one that always runs green.
+on:
+  push:
+    branches:
+      - main
+
+# Never cancel an in-flight deploy: a half-applied rollout must finish.
+concurrency:
+  group: "deploy-${{ github.ref }}"
+  cancel-in-progress: false
+
+# OIDC: request a short-lived token to assume the AWS deploy role.
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  # Gate: do not ship code that hasn't passed the test suite.
+  test:
+    uses: ./.github/workflows/tests.yml
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # OIDC auth — no long-lived access keys.
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      # ubuntu-latest is x86 -> a plain `docker build` produces amd64, which
+      # matches the task def's runtime_platform X86_64. No buildx / --platform.
+      - name: Build and push production image
+        env:
+          ECR_URL: ${{ vars.ECR_REPOSITORY_URL }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build --target prod -t "$ECR_URL:$IMAGE_TAG" .
+          docker push "$ECR_URL:$IMAGE_TAG"
+
+      # Pull the current task definition as the rendering base.
+      - name: Download current task definition
+        env:
+          TASK_FAMILY: ${{ vars.TASK_FAMILY }}
+        run: |
+          aws ecs describe-task-definition \
+            --task-definition "$TASK_FAMILY" \
+            --query 'taskDefinition' \
+            --output json \
+          | jq 'del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)' \
+          > task-def.json
+
+      # Inject the freshly pushed image into the container definition.
+      - name: Render task definition
+        id: render
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: task-def.json
+          container-name: ${{ vars.CONTAINER_NAME }}
+          image: ${{ vars.ECR_REPOSITORY_URL }}:${{ github.sha }}
+
+      # Register the new revision and capture its ARN for the steps below.
+      - name: Register new task definition revision
+        id: register
+        run: |
+          NEW_TASKDEF_ARN=$(aws ecs register-task-definition \
+            --cli-input-json file://${{ steps.render.outputs.task-definition }} \
+            --query 'taskDefinition.taskDefinitionArn' \
+            --output text)
+          echo "Registered: $NEW_TASKDEF_ARN"
+          echo "arn=$NEW_TASKDEF_ARN" >> "$GITHUB_OUTPUT"
+
+      # One-shot migration BEFORE the service update, gated on exit code.
+      # No official action exists for a run-task with an exit-code gate, so
+      # this uses the raw CLI.
+      - name: Run database migrations (one-off task, gated)
+        env:
+          ECS_CLUSTER: ${{ vars.ECS_CLUSTER }}
+          NEW_TASKDEF_ARN: ${{ steps.register.outputs.arn }}
+          CONTAINER_NAME: ${{ vars.CONTAINER_NAME }}
+          PRIVATE_SUBNET_IDS: ${{ vars.PRIVATE_SUBNET_IDS }}
+          ECS_SECURITY_GROUP_ID: ${{ vars.ECS_SECURITY_GROUP_ID }}
+        run: |
+          set -euo pipefail
+
+          # Launch the migration as a single-use Fargate task. The container
+          # command is overridden to run migrations instead of the web server.
+          TASK_ARN=$(aws ecs run-task \
+            --cluster "$ECS_CLUSTER" \
+            --task-definition "$NEW_TASKDEF_ARN" \
+            --launch-type FARGATE \
+            --network-configuration "awsvpcConfiguration={subnets=[$PRIVATE_SUBNET_IDS],securityGroups=[$ECS_SECURITY_GROUP_ID],assignPublicIp=DISABLED}" \
+            --overrides '{"containerOverrides":[{"name":"'"$CONTAINER_NAME"'","command":["python","manage.py","migrate","--noinput"]}]}' \
+            --query 'tasks[0].taskArn' \
+            --output text)
+          echo "Migration task: $TASK_ARN"
+
+          # Block until the task stops.
+          aws ecs wait tasks-stopped \
+            --cluster "$ECS_CLUSTER" \
+            --tasks "$TASK_ARN"
+
+          # Read the container exit code and gate on it.
+          EXIT_CODE=$(aws ecs describe-tasks \
+            --cluster "$ECS_CLUSTER" \
+            --tasks "$TASK_ARN" \
+            --query 'tasks[0].containers[0].exitCode' \
+            --output text)
+          echo "Migration exit code: $EXIT_CODE"
+
+          if [ "$EXIT_CODE" != "0" ]; then
+            echo "::error::Database migration failed (exit code $EXIT_CODE). Aborting before service update."
+            exit 1
+          fi
+          echo "Migrations applied successfully."
+
+      # Only reached if migrations succeeded: roll the service to the new rev.
+      - name: Update ECS service
+        env:
+          ECS_CLUSTER: ${{ vars.ECS_CLUSTER }}
+          ECS_SERVICE: ${{ vars.ECS_SERVICE }}
+          NEW_TASKDEF_ARN: ${{ steps.register.outputs.arn }}
+        run: |
+          aws ecs update-service \
+            --cluster "$ECS_CLUSTER" \
+            --service "$ECS_SERVICE" \
+            --task-definition "$NEW_TASKDEF_ARN"
+
+      - name: Wait for service to stabilize
+        env:
+          ECS_CLUSTER: ${{ vars.ECS_CLUSTER }}
+          ECS_SERVICE: ${{ vars.ECS_SERVICE }}
+        run: |
+          aws ecs wait services-stable \
+            --cluster "$ECS_CLUSTER" \
+            --services "$ECS_SERVICE"
